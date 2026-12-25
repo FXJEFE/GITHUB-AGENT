@@ -1546,9 +1546,16 @@ class TelegramBot:
             return "⚠️ Skill Manager not available"
         conv = self.get_conversation(chat_id)
         if not args:
-            skills = self.skill_manager.list_skills() if hasattr(self.skill_manager, 'list_skills') else []
-            return f"🎯 Current: {conv.current_skill}\nAvailable: {', '.join(skills) if skills else 'DEFAULT'}"
-        conv.current_skill = args.strip().upper()
+            names = ["DEFAULT"] + [s.name for s in self.skill_manager.list_skills()]
+            return f"🎯 Current: {conv.current_skill}\nAvailable: {', '.join(names)}"
+        name = args.strip()
+        if name.upper() == "DEFAULT":
+            conv.current_skill = "DEFAULT"
+        else:
+            skill = self.skill_manager.find_skill(name)
+            if not skill:
+                return f"⚠️ Unknown skill: {name}. Send /skill to list them."
+            conv.current_skill = skill.name
         return f"✅ Skill set to: {conv.current_skill}"
 
     def cmd_sandbox(self, chat_id: int, args: str) -> str:
@@ -1607,7 +1614,9 @@ class TelegramBot:
 
     def cmd_agent(self, chat_id: int, args: str) -> str:
         if not args:
-            return "Usage: /agent <task description>\nRuns autonomous multi-step task solving."
+            return ("Usage: /agent <task description>\nRuns autonomous multi-step task solving. "
+                    "Here it can only list, read and search: commands, Python, "
+                    "file changes and MCP tools need approval in the terminal.")
         if not self.agent:
             return "⚠️ EnhancedAgent not available"
 

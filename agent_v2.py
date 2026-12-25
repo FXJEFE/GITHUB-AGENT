@@ -530,6 +530,9 @@ class EnhancedAgent:
                     logger.info("Voice Manager ready (background)")
                 except Exception as e:
                     logger.warning(f"Voice Manager init failed: {e}")
+            # Last, because a first-time index is slow: build the RAG knowledge
+            # base if it is empty. Needs self.rag, so it can't run in __init__.
+            self._index_at_startup()
 
         threading.Thread(target=_bg_warm_heavy, daemon=True, name="heavy-warmup").start()
 
@@ -543,6 +546,7 @@ class EnhancedAgent:
 
         # Skill Manager
         self.skill_manager = get_skill_manager() if SKILL_MANAGER_AVAILABLE else None
+        self.active_skill: Optional[str] = None  # set by /skill
 
         # MCP auto-activation + self-healing: bring up all enabled mcp.json
         # servers at startup and keep them alive via a background healer.
@@ -655,9 +659,6 @@ class EnhancedAgent:
 
         # Speech integration
         self.speech_enabled = VOICE_AVAILABLE
-
-        # Index codebase at startup if empty
-        self._index_at_startup()
 
         # Robin tool-calling loop state (separate from RAG/chat history to avoid bleed)
         self.tool_history: List[Dict[str, Any]] = []
@@ -1125,7 +1126,32 @@ Answer concisely and technically, citing file names and line numbers when possib
 
         return f"Unknown web command: {cmd}"
 
+    # ── Skills ────────────────────────────────────────────────────────
+    def _system_prompt_for_skill(self, skill_name: Optional[str]) -> str:
+        """The base system prompt, plus the skill's text when one is selected."""
+        if not self.skill_manager or not skill_name or skill_name.upper() == "DEFAULT":
+            return self.system_prompt
+        skill_prompt = self.skill_manager.get_prompt(skill_name)
+        if not skill_prompt:
+            return self.system_prompt
+        return f"{self.system_prompt}\n\n{skill_prompt}"
+
     # ── Agentic mode ──────────────────────────────────────────────────
+    # The only tools /agent may use without approval. Everything else, including
+    # any name that falls through to MCP, can change things or run code.
+    _AGENT_READ_ONLY_TOOLS = frozenset({"ls", "read_file", "search"})
+
+    @staticmethod
+    def _action_approved(name: str, params: dict, approve_cb) -> bool:
+        """Ask approve_cb(name, params). No callback, or an error, means no."""
+        if approve_cb is None:
+            return False
+        try:
+            return approve_cb(name, params) is True
+        except Exception as e:
+            logger.warning(f"Approval prompt failed, refusing '{name}': {e}")
+            return False
+
     def _get_tools_description(self) -> str:
         """JSON tool list for agentic mode."""
         tools = [
@@ -1146,8 +1172,11 @@ Answer concisely and technically, citing file names and line numbers when possib
         ]
         return json.dumps(tools, indent=2)
 
-    def _execute_agent_action(self, action_json: str) -> str:
-        """Parse & execute a tool call from agentic mode."""
+    def _execute_agent_action(self, action_json: str, approve_cb=None) -> str:
+        """Parse & execute a tool call from agentic mode.
+
+        Tools outside _AGENT_READ_ONLY_TOOLS run only if approve_cb says yes.
+        """
         try:
             # Strip markdown code fences if present
             action_json = re.sub(r'^```(?:json)?\s*', '', action_json.strip())
@@ -1155,6 +1184,13 @@ Answer concisely and technically, citing file names and line numbers when possib
             action = json.loads(action_json)
             name = action.get("name", "")
             params = action.get("parameters", {})
+
+            if (name not in self._AGENT_READ_ONLY_TOOLS
+                    and not self._action_approved(name, params, approve_cb)):
+                logger.info(f"Agent action refused: {name}")
+                return (f"Not approved: '{name}' was not run. Do not retry it. "
+                        "Continue with ls, read_file or search, or give a "
+                        "Final Answer saying what could not be done.")
 
             if name == "ls":
                 return self.browser.ls(params.get("path", "."))
@@ -1196,8 +1232,13 @@ Answer concisely and technically, citing file names and line numbers when possib
         except Exception as e:
             return f"Action error: {e}"
 
-    async def process_query_agentic(self, query: str, max_steps: int = 16, feedback_cb=None) -> str:
-        """Autonomous ReAct loop: Thought -> Action -> Observation -> Final Answer."""
+    async def process_query_agentic(self, query: str, max_steps: int = 16, feedback_cb=None,
+                                    approve_cb=None) -> str:
+        """Autonomous ReAct loop: Thought -> Action -> Observation -> Final Answer.
+
+        approve_cb(name, params) is asked before anything that runs code, writes
+        files or calls MCP. Without it those actions are refused.
+        """
         tools_desc = self._get_tools_description()
         system = (
             f"{self.system_prompt}\n\n"
@@ -1229,7 +1270,8 @@ Answer concisely and technically, citing file names and line numbers when possib
                     json_start = action_text.index("{")
                     json_end = action_text.rfind("}") + 1
                     action_json = action_text[json_start:json_end]
-                    observation = self._execute_agent_action(action_json)
+                    observation = self._execute_agent_action(
+                        action_json, approve_cb=approve_cb)
                     if len(observation) > 1000:
                         observation = observation[:1000] + "... [truncated]"
                     history += f"\nObservation: {observation}\n"
@@ -1263,15 +1305,8 @@ Answer concisely and technically, citing file names and line numbers when possib
             except Exception:
                 pass
 
-        # Build system prompt (skill-based if available)
-        sys_prompt = self.system_prompt
-        if self.skill_manager and skill_name != "DEFAULT":
-            try:
-                skill_prompt = self.skill_manager.get_prompt(skill_name)
-                if skill_prompt:
-                    sys_prompt = skill_prompt
-            except Exception:
-                pass
+        # Build system prompt (plus the selected skill, if any)
+        sys_prompt = self._system_prompt_for_skill(skill_name)
 
         # Build conversation — sys_prompt goes via generate(system=...), not
         # into the prompt text (keeps it out of the user turn).
@@ -1538,6 +1573,7 @@ Answer concisely and technically, citing file names and line numbers when possib
                 # Create an emergency inline router so the agent doesn't die
                 class _EmergencyRouter:
                     available_models = ["LocalLarry-15b:latest"]
+                    current_model = "LocalLarry-15b:latest"
                     def route_query(self, q): return ("LocalLarry-15b:latest", "chat", 32768)
                     def detect_task(self, q): return "chat"
                     def generate(self, p, **k): return "[Emergency] Router broken. Start ollama + /model LocalLarry-15b:latest"
@@ -1546,6 +1582,12 @@ Answer concisely and technically, citing file names and line numbers when possib
 
         model = self.get_model_for_query(query)
         task = self.router.detect_task(query) if hasattr(self.router, "detect_task") else "chat"
+        # Fallback routers return plain text; everything below needs a TaskType.
+        if not isinstance(task, TaskType):
+            try:
+                task = TaskType(task)
+            except ValueError:
+                task = TaskType.CHAT
 
         self.activity.emit(ActivityStream.MODEL_SELECTED,
                            f"{model} -> {task.value}", {"model": model, "task": task.value})
@@ -1622,7 +1664,7 @@ Answer concisely and technically, citing file names and line numbers when possib
                            "prompt_len": len(full_prompt)})
         response = self.router.generate(
             full_prompt, model=model, options=hw_options,
-            system=self.system_prompt)
+            system=self._system_prompt_for_skill(self.active_skill))
         self.activity.emit(ActivityStream.RESPONSE_DONE, f"Response: {len(response)} chars", {
                            "model": model, "response_len": len(response)})
 
@@ -2066,6 +2108,26 @@ def _read_user_prompt(prompt_str: str) -> str:
     return first
 
 
+def _approve_in_terminal(name: str, params: dict) -> bool:
+    """Show an /agent action in full and ask y/N. Anything but y/yes is no."""
+    def visible(value) -> str:
+        # ASCII-only JSON escapes control and bidi characters, so the model
+        # can't hide or rewrite part of what is being approved.
+        return json.dumps(value).replace("\x7f", "\\u007f")
+
+    print(f"\n⚠️ The agent wants to run: {visible(name)}")
+    if isinstance(params, dict):
+        for key, value in params.items():
+            print(f"  {visible(key)}: {visible(value)}")
+    else:
+        print(f"  {visible(params)}")
+    try:
+        reply = input("Allow this once? (y/N): ")
+    except EOFError:
+        return False
+    return reply.strip().lower() in ("y", "yes")
+
+
 async def main():
     """Main interactive loop."""
     # Rich console or plain
@@ -2304,11 +2366,18 @@ async def main():
                     continue
 
                 elif cmd == "web":
+                    summarize = bool(args) and args[0].lower() == "summarize"
+                    if summarize:
+                        args = args[1:]
                     if args:
                         url = args[0]
                         if not url.startswith(("http://", "https://")):
                             print(
                                 "❌ Only http:// and https:// URLs are allowed")
+                            continue
+                        if summarize:
+                            print(agent.execute_web_command(
+                                "web", ["summarize", url]))
                             continue
                         print(f"🌐 Fetching: {url}")
                         try:
@@ -2335,7 +2404,7 @@ async def main():
                         except Exception as e:
                             print(f"❌ Error: {e}")
                     else:
-                        print("❌ Usage: /web <url>")
+                        print("❌ Usage: /web <url>  |  /web summarize <url>")
                     continue
 
                 elif cmd in ["ls", "cd", "pwd", "tree", "cat", "read", "type",
@@ -2604,6 +2673,7 @@ async def main():
                         "",
                         "Agentic Mode:",
                         "  /agent <task>        - Autonomous multi-step task solving",
+                        "                         (asks before commands, code, file changes and MCP tools)",
                         "",
                         "MCP Tools (Native - No Docker Required):",
                         "  /mcplegacy           - Show legacy in-process MCP toolkit status",
@@ -2721,7 +2791,7 @@ async def main():
                         print(f"❌ Voice status failed: {e}")
                         continue
                     print("\n🎤 Voice Module Status:")
-                    print("= * 40")
+                    print("=" * 40)
                     print(
                         f"🗣️ STT: {'✅' if status.get('stt_available') else '❌'} {status.get('stt_model', 'N/A')}")
                     print(
@@ -2845,7 +2915,9 @@ async def main():
 
                         def _feedback(msg):
                             print(f"{msg}")
-                        result = await agent.process_query_agentic(task, feedback_cb=_feedback)
+                        result = await agent.process_query_agentic(
+                            task, feedback_cb=_feedback,
+                            approve_cb=_approve_in_terminal)
                         print(
                             f"\n🤖 Agent result:\n{result}")
                     continue
@@ -3390,12 +3462,21 @@ async def main():
                     if not agent.skill_manager:
                         print("Skill Manager not available")
                     elif not args:
-                        skills = agent.skill_manager.list_skills() if hasattr(
-                            agent.skill_manager, 'list_skills') else []
+                        names = [s.name for s in agent.skill_manager.list_skills()]
+                        print(f"Current skill: {agent.active_skill or 'default'}")
                         print(
-                            f"Available skills: {', '.join(skills) if skills else 'none'}")
+                            f"Available skills: {', '.join(names) if names else 'none'}")
+                    elif args[0].lower() == "default":
+                        agent.active_skill = None
+                        print("Skill cleared")
                     else:
-                        print(f"Skill set to: {args[0]}")
+                        skill = agent.skill_manager.find_skill(args[0])
+                        if skill:
+                            agent.active_skill = skill.name
+                            print(f"Skill set to: {skill.name}")
+                        else:
+                            print(
+                                f"❌ Unknown skill: {args[0]}. Use /skill to list them.")
                     continue
 
                 elif cmd == "robin":

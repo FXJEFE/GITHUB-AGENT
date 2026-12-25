@@ -279,6 +279,28 @@ class SkillManager:
         """Get skill by name"""
         return self.skills.get(name)
 
+    def find_skill(self, name: str) -> Optional[Skill]:
+        """Get an enabled skill by name, ignoring case"""
+        wanted = name.lower()
+        for skill in self.skills.values():
+            if skill.enabled and skill.name.lower() == wanted:
+                return skill
+        return None
+
+    def get_prompt(self, name: str) -> Optional[str]:
+        """System prompt text for a skill, or None if unknown or disabled"""
+        skill = self.find_skill(name)
+        if not skill:
+            return None
+        lines = [f"Active skill: {skill.name}", skill.description]
+        if skill.parameters:
+            lines.append("Parameters:")
+            lines += [f"- {key}: {text}" for key, text in skill.parameters.items()]
+        if skill.examples:
+            lines.append("Examples:")
+            lines += [f"- {example}" for example in skill.examples]
+        return "\n".join(lines)
+
     def list_skills(
         self,
         category: Optional[str] = None,
